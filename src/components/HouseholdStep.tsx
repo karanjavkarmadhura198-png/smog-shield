@@ -5,6 +5,7 @@ import {
   COOKING_FUEL_OPTIONS,
   VULNERABILITY_OPTIONS,
 } from "@/lib/constants";
+import { usePlanLoadingText } from "@/lib/usePlanLoadingText";
 import type {
   AirQualityReading,
   CommuteMode,
@@ -36,6 +37,11 @@ export function HouseholdStep({
   onGenerate,
   onUseFallbackPreview,
 }: HouseholdStepProps) {
+  const generateButtonLabel = usePlanLoadingText(
+    isGenerating,
+    "Generate Personalized Plan →"
+  );
+
   function toggleVulnerability(group: VulnerabilityGroup) {
     const exists = profile.vulnerabilities.includes(group);
     const next = exists
@@ -210,7 +216,7 @@ export function HouseholdStep({
             onClick={onGenerate}
             className="flex-1 rounded-xl bg-teal-700 px-5 py-3.5 text-base font-semibold text-white shadow-sm hover:bg-teal-800 disabled:opacity-60 transition-colors"
           >
-            {isGenerating ? "Generating Gemini Plan..." : "Generate Personalized Plan →"}
+            {generateButtonLabel}
           </button>
         </div>
       </div>

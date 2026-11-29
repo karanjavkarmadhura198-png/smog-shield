@@ -70,6 +70,7 @@ export interface PersonalizedPlan {
   actions: PlanAction[];
   generatedBy: "gemini" | "fallback";
   modelUsed?: string;
+  geminiBusy?: boolean;
 }
 
 export interface ImpactSummary {

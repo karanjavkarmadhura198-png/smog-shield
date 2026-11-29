@@ -4,6 +4,7 @@ import {
   getCookingFuelLabel,
   getVulnerabilityLabel,
 } from "@/lib/constants";
+import { buildFallbackPlan } from "@/lib/fallbackPlan";
 import type {
   AirQualityReading,
   HouseholdProfile,
@@ -22,6 +23,82 @@ const VALID_CATEGORIES = new Set<PlanCategory>([
   "indoorHacks",
   "sustainableAlternatives",
 ]);
+
+const MAX_GEMINI_ATTEMPTS = 3;
+const INITIAL_RETRY_DELAY_MS = 1000;
+const REQUEST_TIMEOUT_MS = 12_000;
+const MAX_OUTPUT_TOKENS = 2048;
+const RETRYABLE_GEMINI_STATUSES = new Set([429, 503]);
+
+type ThinkingConfig = { thinkingLevel: "minimal" | "low" } | { thinkingBudget: number };
+
+function buildThinkingConfig(model: string): ThinkingConfig | undefined {
+  if (/^gemini-(?:[3-9]|\d{2,})/i.test(model)) {
+    return /pro/i.test(model) ? { thinkingLevel: "low" } : { thinkingLevel: "minimal" };
+  }
+  if (/^gemini-2\.5/i.test(model)) {
+    return /pro/i.test(model) ? { thinkingBudget: 128 } : { thinkingBudget: 0 };
+  }
+  return undefined;
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Calls Gemini generateContent with a 12s per-attempt timeout and up to 3 attempts
+ * (exponential backoff 1s, 2s) on 429, 503, timeouts, or network errors.
+ * Returns null if all attempts fail with retryable errors.
+ */
+async function fetchGeminiWithRetry(
+  endpoint: string,
+  apiKey: string,
+  payloadBody: string
+): Promise<Response | null> {
+  for (let attempt = 1; attempt <= MAX_GEMINI_ATTEMPTS; attempt++) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => {
+      controller.abort(new Error(`Gemini API request timed out after ${REQUEST_TIMEOUT_MS}ms`));
+    }, REQUEST_TIMEOUT_MS);
+
+    try {
+      const response = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": apiKey,
+        },
+        body: payloadBody,
+        signal: controller.signal,
+      });
+
+      if (!RETRYABLE_GEMINI_STATUSES.has(response.status)) {
+        return response;
+      }
+
+      const errText = await response.text().catch(() => "");
+      console.warn(
+        `Gemini API transient error (attempt ${attempt}/${MAX_GEMINI_ATTEMPTS}, status ${response.status}):`,
+        errText
+      );
+    } catch (error) {
+      const reason = controller.signal.aborted ? "timeout" : "network error";
+      console.warn(
+        `Gemini API ${reason} (attempt ${attempt}/${MAX_GEMINI_ATTEMPTS}):`,
+        error
+      );
+    } finally {
+      clearTimeout(timeoutId);
+    }
+
+    if (attempt < MAX_GEMINI_ATTEMPTS) {
+      await delay(INITIAL_RETRY_DELAY_MS * 2 ** (attempt - 1));
+    }
+  }
+
+  return null;
+}
 
 function clampPct(value: unknown, max: number): number {
   const num = typeof value === "number" ? value : Number(value);
@@ -117,28 +194,20 @@ export async function POST(request: Request) {
       ? household.vulnerabilities.map(getVulnerabilityLabel).join(", ")
       : "No specific high-risk sensitivities reported";
 
-  const prompt = `You are a practical, empathetic environmental health assistant helping a family protect themselves during severe winter smog.
+  const cityLocation = [airQuality.city.name, airQuality.city.admin1, airQuality.city.country]
+    .filter(Boolean)
+    .join(", ");
 
-Context:
-- City: ${airQuality.city.name}${airQuality.city.admin1 ? `, ${airQuality.city.admin1}` : ""}${airQuality.city.country ? `, ${airQuality.city.country}` : ""}
-- Live US AQI: ${airQuality.usAqi} (${airQuality.severity.label})
-- Live PM2.5: ${airQuality.pm25} µg/m³
-- Household vulnerabilities: ${vulnerabilityText}
-- Primary commute mode: ${getCommuteLabel(household.commuteMode)}
-- Cooking fuel: ${getCookingFuelLabel(household.cookingFuel)}
+  const prompt = `Create a practical, budget-conscious winter smog plan as JSON.
 
-Generate a practical, non-alarmist, budget-conscious personalized action plan with EXACTLY 9 actions:
-- 3 actions in category "dailyRoutine"
-- 3 actions in category "indoorHacks"
-- 3 actions in category "sustainableAlternatives"
+City: ${cityLocation} | US AQI: ${airQuality.usAqi} (${airQuality.severity.label}) | PM2.5: ${airQuality.pm25} µg/m³
+Household: ${vulnerabilityText} | Commute: ${getCommuteLabel(household.commuteMode)} | Cooking: ${getCookingFuelLabel(household.cookingFuel)}
 
 Requirements:
-- Tailor every action directly to the city's current AQI/PM2.5 level, the household vulnerabilities, commute mode, and cooking fuel.
-- For each action, provide a concise "title" (max 10 words), a clear "description" (1-2 sentences, practical steps), and a "directImpact" (1 concise sentence explaining the direct mechanism/benefit on personal exposure or emissions).
-- Provide realistic integer estimates:
-  - "exposureReductionPct": 0 to 35 (how much adopting this single action reduces personal smog/PM2.5 inhalation exposure)
-  - "emissionReductionPct": 0 to 35 (how much this action reduces household/local winter smog emissions; 0 if purely protective like wearing a mask or running a filter)
-- Do not prescribe medical dosages or replace emergency medical advice.`;
+- Keep all text concise: "summary" and "urgencyNote" under 25 words each.
+- Include about 3 actions per category ("dailyRoutine", "indoorHacks", "sustainableAlternatives"), tailored to the AQI and household.
+- Each action: concise "title" (<=8 words), "description" (<25 words), "directImpact" (<25 words), integer "exposureReductionPct" (0-35), integer "emissionReductionPct" (0-35; 0 if protective only).
+- Non-alarmist; no medical dosages.`;
 
   const responseSchema = {
     type: "OBJECT",
@@ -181,21 +250,28 @@ Requirements:
       model
     )}:generateContent`;
 
-    const geminiRes = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-goog-api-key": apiKey,
-      },
-      body: JSON.stringify({
+    const thinkingConfig = buildThinkingConfig(model);
+    const geminiRes = await fetchGeminiWithRetry(
+      endpoint,
+      apiKey,
+      JSON.stringify({
         contents: [{ role: "user", parts: [{ text: prompt }] }],
         generationConfig: {
           temperature: 0.4,
+          maxOutputTokens: MAX_OUTPUT_TOKENS,
           responseMimeType: "application/json",
           responseSchema,
+          ...(thinkingConfig ? { thinkingConfig } : {}),
         },
-      }),
-    });
+      })
+    );
+
+    if (!geminiRes) {
+      return NextResponse.json({
+        ...buildFallbackPlan(airQuality, household),
+        geminiBusy: true,
+      });
+    }
 
     if (!geminiRes.ok) {
       const errText = await geminiRes.text();
