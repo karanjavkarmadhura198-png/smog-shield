@@ -30,11 +30,11 @@ const REQUEST_TIMEOUT_MS = 12_000;
 const MAX_OUTPUT_TOKENS = 2048;
 const RETRYABLE_GEMINI_STATUSES = new Set([429, 503]);
 
-type ThinkingConfig = { thinkingLevel: "minimal" | "low" } | { thinkingBudget: number };
+type ThinkingConfig = { thinkingLevel: "low" } | { thinkingBudget: number };
 
 function buildThinkingConfig(model: string): ThinkingConfig | undefined {
   if (/^gemini-(?:[3-9]|\d{2,})/i.test(model)) {
-    return /pro/i.test(model) ? { thinkingLevel: "low" } : { thinkingLevel: "minimal" };
+    return { thinkingLevel: "low" };
   }
   if (/^gemini-2\.5/i.test(model)) {
     return /pro/i.test(model) ? { thinkingBudget: 128 } : { thinkingBudget: 0 };
